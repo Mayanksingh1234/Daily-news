@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useState } from "react";
 import { apiRequest } from "@/lib/api";
+import { supabase } from "@/lib/supabase/client";
 
 interface Episode {
   id: string;
@@ -19,19 +20,14 @@ interface EpisodeListProps {
   briefingId: string;
 }
 
-function EpisodeList({
-  briefingId,
-}: EpisodeListProps) {
-  const [episodes, setEpisodes] =
-    useState<Episode[]>([]);
-
-  const [loading, setLoading] =
-    useState(true);
-
-  const [error, setError] =
-    useState("");
+function EpisodeList({ briefingId }: EpisodeListProps) {
+  const [episodes, setEpisodes] = useState<Episode[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
 
   useEffect(() => {
+    let isMounted = true;
+
     const fetchEpisodes = async () => {
       try {
         setLoading(true);
@@ -41,20 +37,177 @@ function EpisodeList({
           `/briefings/${briefingId}/episodes`
         );
 
-        setEpisodes(data || []);
+        if (isMounted) {
+          setEpisodes(data || []);
+        }
       } catch (error) {
-        setError(
-          error instanceof Error
-            ? error.message
-            : "Failed to load episodes."
-        );
+        if (isMounted) {
+          setError(
+            error instanceof Error
+              ? error.message
+              : "Failed to load episodes."
+          );
+        }
       } finally {
-        setLoading(false);
+        if (isMounted) {
+          setLoading(false);
+        }
       }
     };
 
     fetchEpisodes();
+
+    /*
+     * Supabase Realtime subscription
+     *
+     * This listens for:
+     * - INSERT: a new episode is created
+     * - UPDATE: episode status changes
+     * - DELETE: an episode is deleted
+     */
+    const channel = supabase
+      .channel(`episodes-${briefingId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "episodes",
+          filter: `briefing_id=eq.${briefingId}`,
+        },
+        (payload) => {
+          console.log("Realtime episode update:", payload);
+
+          if (!isMounted) {
+            return;
+          }
+
+          /*
+           * New episode created
+           */
+          if (payload.eventType === "INSERT") {
+            const newEpisode = payload.new as Episode;
+
+            setEpisodes((previousEpisodes) => {
+              // Prevent duplicate episodes
+              if (
+                previousEpisodes.some(
+                  (episode) => episode.id === newEpisode.id
+                )
+              ) {
+                return previousEpisodes;
+              }
+
+              return [newEpisode, ...previousEpisodes];
+            });
+          }
+
+          /*
+           * Existing episode updated
+           *
+           * This is what makes:
+           *
+           * pending
+           *     ↓
+           * researching
+           *     ↓
+           * generating_script
+           *     ↓
+           * generating_audio
+           *     ↓
+           * ready
+           *
+           * appear automatically in the UI.
+           */
+          if (payload.eventType === "UPDATE") {
+            const updatedEpisode = payload.new as Episode;
+
+            setEpisodes((previousEpisodes) =>
+              previousEpisodes.map((episode) =>
+                episode.id === updatedEpisode.id
+                  ? {
+                      ...episode,
+                      ...updatedEpisode,
+                    }
+                  : episode
+              )
+            );
+          }
+
+          /*
+           * Episode deleted
+           */
+          if (payload.eventType === "DELETE") {
+            setEpisodes((previousEpisodes) =>
+              previousEpisodes.filter(
+                (episode) => episode.id !== payload.old.id
+              )
+            );
+          }
+        }
+      )
+      .subscribe((status) => {
+        console.log(
+          `Realtime subscription for briefing ${briefingId}:`,
+          status
+        );
+      });
+
+    /*
+     * Cleanup
+     *
+     * When the component is removed or briefingId changes,
+     * unsubscribe from the realtime channel.
+     */
+    return () => {
+      isMounted = false;
+      supabase.removeChannel(channel);
+    };
   }, [briefingId]);
+
+  /*
+   * Convert backend status values into user-friendly text.
+   */
+  const getStatusText = (status: string) => {
+    switch (status) {
+      case "pending":
+        return "Queued";
+
+      case "researching":
+        return "Researching sources...";
+
+      case "generating_script":
+        return "Writing podcast script...";
+
+      case "generating_audio":
+        return "Generating audio...";
+
+      case "ready":
+        return "Ready";
+
+      case "failed":
+        return "Failed";
+
+      default:
+        return "Processing...";
+    }
+  };
+
+  /*
+   * Status badge styling
+   */
+  const getStatusClass = (status: string) => {
+    switch (status) {
+      case "ready":
+        return "bg-green-100 text-green-700";
+
+      case "failed":
+        return "bg-red-100 text-red-700";
+
+      default:
+        return "bg-yellow-100 text-yellow-700";
+    }
+  };
 
   if (loading) {
     return (
@@ -107,18 +260,15 @@ function EpisodeList({
             </div>
 
             <span
-              className={`w-fit rounded-full px-2.5 py-1 text-xs font-medium ${
-                episode.status === "ready"
-                  ? "bg-green-100 text-green-700"
-                  : episode.status === "failed"
-                  ? "bg-red-100 text-red-700"
-                  : "bg-yellow-100 text-yellow-700"
-              }`}
+              className={`w-fit rounded-full px-2.5 py-1 text-xs font-medium ${getStatusClass(
+                episode.status
+              )}`}
             >
-              {episode.status}
+              {getStatusText(episode.status)}
             </span>
           </div>
 
+          {/* Audio player */}
           {episode.status === "ready" &&
             episode.audio_url && (
               <div className="mt-4">
@@ -131,13 +281,15 @@ function EpisodeList({
               </div>
             )}
 
+          {/* Generation progress */}
           {episode.status !== "ready" &&
             episode.status !== "failed" && (
               <p className="mt-3 text-sm text-gray-500">
-                Your podcast is being generated...
+                {getStatusText(episode.status)}
               </p>
             )}
 
+          {/* Error */}
           {episode.status === "failed" &&
             episode.error_message && (
               <p className="mt-3 text-sm text-red-600">
@@ -145,6 +297,7 @@ function EpisodeList({
               </p>
             )}
 
+          {/* Transcript */}
           {episode.status === "ready" &&
             episode.script && (
               <details className="mt-4">

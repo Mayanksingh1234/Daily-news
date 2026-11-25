@@ -74,9 +74,11 @@ function CreateBriefing({
       setMinute("00");
       setPeriod("AM");
 
-      setSuccess(
-        "Briefing created successfully."
-      );
+      setSuccess("Briefing created successfully.");
+
+      setTimeout(() => {
+        setSuccess("");
+      }, 3000);
 
       onCreated();
     } catch (error) {
@@ -168,7 +170,7 @@ function CreateBriefing({
 
             {/* Minute */}
 
-           <select
+            <select
               value={minute}
               onChange={(event) =>
                 setMinute(event.target.value)
@@ -196,7 +198,7 @@ function CreateBriefing({
 
             {/* AM / PM */}
 
-           <select
+            <select
               value={period}
               onChange={(event) =>
                 setPeriod(event.target.value)
@@ -215,17 +217,11 @@ function CreateBriefing({
           </div>
         </div>
 
-        {/* Messages */}
+        {/* Error */}
 
         {error && (
           <p className="text-sm text-red-600">
             {error}
-          </p>
-        )}
-
-        {success && (
-          <p className="text-sm text-green-600">
-            {success}
           </p>
         )}
 
@@ -241,6 +237,23 @@ function CreateBriefing({
             : "Create Briefing"}
         </button>
       </form>
+
+      {/* Success Toast */}
+
+      {success && (
+        <div
+          className="fixed right-5 top-5 z-50 flex items-center gap-3
+                     rounded-lg bg-green-600 px-5 py-3
+                     text-sm font-medium text-white
+                     shadow-lg animate-in fade-in slide-in-from-right-5"
+        >
+          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-white text-green-600">
+            ✓
+          </span>
+
+          <span>{success}</span>
+        </div>
+      )}
     </section>
   );
 }

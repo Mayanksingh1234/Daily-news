@@ -347,9 +347,11 @@ function EpisodeList({ briefingId }: EpisodeListProps) {
                   View transcript
                 </summary>
 
-                <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-gray-600">
-                  {episode.script}
-                </p>
+                <div className="mt-3 max-h-64 overflow-y-auto overflow-x-hidden rounded-lg border border-gray-200 bg-white p-3 sm:max-h-80">
+                  <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm leading-6 text-gray-600">
+                    {episode.script}
+                  </p>
+                </div>
               </details>
             )}
         </div>

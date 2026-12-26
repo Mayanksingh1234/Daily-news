@@ -23,6 +23,7 @@ class EmailService:
         to_email: str,
         title: str,
         audio_url: str,
+        idempotency_key: str | None = None,
     ):
         payload = {
             "from": self.from_email,
@@ -60,12 +61,16 @@ class EmailService:
             """,
         }
 
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+
         response = requests.post(
             self.url,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             json=payload,
             timeout=30,
         )

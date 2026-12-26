@@ -12,6 +12,10 @@ tts_service = GnaniTTS()
 email_service = EmailService()
 
 
+class EmailDeliveryError(RuntimeError):
+    """Raised separately so an email outage does not mark audio as failed."""
+
+
 def get_user_email(user_id: str) -> str:
     """
     Retrieve the user's email from Supabase Auth.
@@ -52,7 +56,7 @@ def generate_episode(
         episode_response = (
             supabase
             .table("episodes")
-            .select("user_id, title")
+            .select("user_id, title, status, audio_url")
             .eq("id", episode_id)
             .single()
             .execute()
@@ -66,11 +70,26 @@ def generate_episode(
             )
 
         user_id = episode["user_id"]
+        title = episode.get("title") or topic
 
-        title = (
-            episode.get("title")
-            or topic
-        )
+        # If the worker crashed after audio generation, retry only email delivery.
+        if episode.get("status") == "ready" and episode.get("audio_url"):
+            try:
+                email_service.send_episode_email(
+                    to_email=get_user_email(user_id),
+                    title=title,
+                    audio_url=episode["audio_url"],
+                    idempotency_key=f"episode-ready-{episode_id}",
+                )
+            except Exception as email_error:
+                raise EmailDeliveryError(str(email_error)) from email_error
+            return {
+                "episode_id": episode_id,
+                "status": "ready",
+                "audio_url": episode["audio_url"],
+                "script": None,
+                "sources": [],
+            }
 
         # -----------------------------------------
         # 2. Get user email
@@ -124,13 +143,11 @@ def generate_episode(
                 ),
             })
 
+        # A retried job may revisit this stage. Replace prior source rows so
+        # retries do not accumulate duplicate citations.
+        supabase.table("sources").delete().eq("episode_id", episode_id).execute()
         if source_rows:
-            (
-                supabase
-                .table("sources")
-                .insert(source_rows)
-                .execute()
-            )
+            supabase.table("sources").insert(source_rows).execute()
 
         # -----------------------------------------
         # 6. Generate podcast script
@@ -257,28 +274,16 @@ def generate_episode(
         # -----------------------------------------
 
         try:
-
             email_service.send_episode_email(
                 to_email=user_email,
                 title=title,
                 audio_url=audio_url,
+                idempotency_key=f"episode-ready-{episode_id}",
             )
-
-            print(
-                f"[EMAIL] Email sent successfully "
-                f"to {user_email}"
-            )
-
+            print(f"[EMAIL] Email sent successfully to {user_email}")
         except Exception as email_error:
-
-            # Email failure should NOT make
-            # the successfully generated
-            # episode fail.
-
-            print(
-                f"[EMAIL ERROR] "
-                f"{email_error}"
-            )
+            # Keep the episode ready and let the durable job retry delivery.
+            raise EmailDeliveryError(str(email_error)) from email_error
 
         # -----------------------------------------
         # 13. Return completed episode
@@ -292,14 +297,12 @@ def generate_episode(
             "sources": sources,
         }
 
+    except EmailDeliveryError:
+        # Audio is already ready. Preserve that state while the queue retries email.
+        raise
     except Exception as error:
-
         supabase.table("episodes").update({
             "status": "failed",
-            "error_message": str(error),
-        }).eq(
-            "id",
-            episode_id
-        ).execute()
-
+            "error_message": str(error)[:4000],
+        }).eq("id", episode_id).execute()
         raise

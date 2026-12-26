@@ -1,192 +1,105 @@
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+"""Create durable episode jobs for scheduled briefings."""
+
+import logging
+from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.database import supabase
-from app.services.episode_service import generate_episode
+
+logger = logging.getLogger(__name__)
 
 
-def process_episode(
-    episode_id: str,
-    briefing_id: str,
-    topic: str,
-):
-    """
-    Runs the complete episode generation pipeline
-    in the background.
-    """
-
-    print(
-        f"[BACKGROUND] Starting episode generation: {episode_id}"
-    )
-
+def _parse_created_at(value: str | None, tz: ZoneInfo) -> datetime | None:
+    if not value:
+        return None
     try:
-        result = generate_episode(
-            episode_id=episode_id,
-            briefing_id=briefing_id,
-            topic=topic,
-        )
-
-        print(
-            f"[BACKGROUND] Episode completed: {episode_id}"
-        )
-
-        return result
-
-    except Exception as error:
-        print(
-            f"[BACKGROUND] Episode failed: "
-            f"{episode_id} - {error}"
-        )
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(tz)
+    except (TypeError, ValueError):
+        logger.warning("Could not parse briefing created_at=%r", value)
+        return None
 
 
-def create_episode_for_briefing(
-    briefing: dict,
-):
-    """
-    Creates an episode for a scheduled briefing
-    and starts the generation pipeline.
-    """
+def enqueue_episode(episode_id: str, briefing_id: str, topic: str) -> None:
+    """Insert a durable queue record. Unique episode_id prevents duplicate jobs."""
+    supabase.table("episode_jobs").upsert(
+        {
+            "episode_id": episode_id,
+            "briefing_id": briefing_id,
+            "topic": topic,
+            "status": "queued",
+            "run_after": datetime.now(timezone.utc).isoformat(),
+        },
+        on_conflict="episode_id",
+        ignore_duplicates=True,
+    ).execute()
 
-    briefing_id = briefing["id"]
-    user_id = briefing["user_id"]
-    topic = briefing["topic"]
 
-    scheduled_time = briefing["scheduled_time"]
-    timezone_name = briefing.get(
-        "timezone",
-        "Asia/Kolkata",
-    )
+def create_episode_for_briefing(briefing: dict) -> str | None:
+    """Atomically create today's scheduled episode and its durable job."""
+    timezone_name = briefing.get("timezone") or "Asia/Kolkata"
+    try:
+        tz = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        logger.exception("Invalid timezone on briefing %s", briefing.get("id"))
+        return None
 
-    tz = ZoneInfo(timezone_name)
+    now_local = datetime.now(tz)
+    scheduled_clock = time.fromisoformat(str(briefing["scheduled_time"])[:8])
+    scheduled_local = datetime.combine(now_local.date(), scheduled_clock, tzinfo=tz)
 
-    now = datetime.now(tz)
+    if now_local < scheduled_local:
+        return None
 
-    scheduled_for = now.replace(
-        hour=int(scheduled_time[:2]),
-        minute=int(scheduled_time[3:5]),
-        second=0,
-        microsecond=0,
-    )
+    # A briefing created after today's scheduled time should start tomorrow,
+    # not immediately on creation. Older briefings are eligible for catch-up.
+    created_local = _parse_created_at(briefing.get("created_at"), tz)
+    if (
+        created_local
+        and created_local.date() == now_local.date()
+        and created_local > scheduled_local
+    ):
+        return None
 
-    # Prevent duplicate generation for the same
-    # briefing on the same scheduled occurrence.
-    existing = (
-        supabase
-        .table("episodes")
-        .select("id")
-        .eq("briefing_id", briefing_id)
-        .eq(
-            "scheduled_for",
-            scheduled_for.astimezone(
-                timezone.utc
-            ).isoformat(),
-        )
-        .limit(1)
-        .execute()
-    )
+    scheduled_for_utc = scheduled_local.astimezone(timezone.utc).isoformat()
+    result = supabase.rpc(
+        "enqueue_scheduled_episode",
+        {
+            "p_briefing_id": briefing["id"],
+            "p_user_id": briefing["user_id"],
+            "p_topic": briefing["topic"],
+            "p_scheduled_for": scheduled_for_utc,
+        },
+    ).execute()
 
-    if existing.data:
-        print(
-            f"[SCHEDULER] Episode already exists "
-            f"for briefing {briefing_id}"
-        )
-        return
+    episode_id = result.data
+    if isinstance(episode_id, list):
+        episode_id = episode_id[0] if episode_id else None
+    if isinstance(episode_id, dict):
+        episode_id = episode_id.get("enqueue_scheduled_episode") or episode_id.get("id")
 
-    episode_data = {
-        "briefing_id": briefing_id,
-        "user_id": user_id,
-        "title": topic,
-        "status": "pending",
-        "scheduled_for": scheduled_for.astimezone(
-            timezone.utc
-        ).isoformat(),
-    }
+    if episode_id:
+        logger.info("Scheduled episode enqueued: %s", episode_id)
+        return str(episode_id)
 
+    logger.warning("No episode ID returned for briefing %s", briefing["id"])
+    return None
+
+
+def check_scheduled_briefings() -> None:
+    """Check active briefings and recover today's missed scheduled run."""
+    logger.info("Checking scheduled briefings")
     response = (
-        supabase
-        .table("episodes")
-        .insert(episode_data)
-        .execute()
-    )
-
-    if not response.data:
-        print(
-            f"[SCHEDULER] Failed to create episode "
-            f"for briefing {briefing_id}"
-        )
-        return
-
-    episode = response.data[0]
-
-    print(
-        f"[SCHEDULER] Created episode "
-        f"{episode['id']}"
-    )
-
-    process_episode(
-        episode_id=episode["id"],
-        briefing_id=briefing_id,
-        topic=topic,
-    )
-
-
-def check_scheduled_briefings():
-    """
-    Runs every minute.
-
-    Finds active briefings whose scheduled time
-    matches the current local time.
-    """
-
-    print("[SCHEDULER] Checking scheduled briefings...")
-
-    response = (
-        supabase
-        .table("briefings")
-        .select("*")
+        supabase.table("briefings")
+        .select("id,user_id,topic,scheduled_time,timezone,created_at")
         .eq("active", True)
         .execute()
     )
 
-    briefings = response.data or []
-
-    for briefing in briefings:
-
+    for briefing in response.data or []:
         try:
-            timezone_name = briefing.get(
-                "timezone",
-                "Asia/Kolkata",
-            )
-
-            tz = ZoneInfo(timezone_name)
-
-            now = datetime.now(tz)
-
-            scheduled_time = briefing["scheduled_time"]
-
-            scheduled_hour = int(
-                scheduled_time[:2]
-            )
-
-            scheduled_minute = int(
-                scheduled_time[3:5]
-            )
-
-            if (
-                now.hour == scheduled_hour
-                and now.minute == scheduled_minute
-            ):
-                print(
-                    f"[SCHEDULER] Time matched for "
-                    f"briefing: {briefing['id']}"
-                )
-
-                create_episode_for_briefing(
-                    briefing
-                )
-
-        except Exception as error:
-            print(
-                f"[SCHEDULER] Error processing "
-                f"briefing {briefing['id']}: {error}"
-            )
+            create_episode_for_briefing(briefing)
+        except Exception:
+            logger.exception("Could not enqueue briefing %s", briefing.get("id"))

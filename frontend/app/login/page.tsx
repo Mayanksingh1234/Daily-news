@@ -14,11 +14,14 @@ export default function LoginPage() {
   const [error, setError] = useState("");
 
   const handleLogin = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
+  e.preventDefault();
 
-    setLoading(true);
-    setError("");
+  if (loading) return;
 
+  setLoading(true);
+  setError("");
+
+  try {
     const { error } = await supabase.auth.signInWithPassword({
       email,
       password,
@@ -26,12 +29,19 @@ export default function LoginPage() {
 
     if (error) {
       setError(error.message);
-      setLoading(false);
       return;
     }
 
-    router.push("/");
-  };
+    router.replace("/");
+  } catch (err) {
+    console.error("Login failed:", err);
+    setError("Unable to sign in. Please try again.");
+  } finally {
+    setEmail("");
+    setPassword("");
+    setLoading(false);
+  }
+};
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-gray-50 px-4 py-8 sm:px-6 lg:px-8">

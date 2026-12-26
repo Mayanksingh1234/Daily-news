@@ -14,6 +14,7 @@ interface Episode {
   error_message?: string;
   generated_at?: string;
   created_at: string;
+  sources?: { id?: string; title: string; url: string; published_at?: string | null }[];
 }
 
 interface EpisodeListProps {
@@ -76,7 +77,7 @@ function EpisodeList({ briefingId }: EpisodeListProps) {
           filter: `briefing_id=eq.${briefingId}`,
         },
         (payload) => {
-          console.log("Realtime episode update:", payload);
+          // console.log("Realtime episode update:", payload);
 
           if (!isMounted) {
             return;
@@ -125,13 +126,23 @@ function EpisodeList({ briefingId }: EpisodeListProps) {
             setEpisodes((previousEpisodes) =>
               previousEpisodes.map((episode) =>
                 episode.id === updatedEpisode.id
-                  ? {
-                      ...episode,
-                      ...updatedEpisode,
-                    }
+                  ? { ...episode, ...updatedEpisode }
                   : episode
               )
             );
+
+            // Sources are stored in a related table, so refresh the episode
+            // payload when generation completes to include its citations.
+            if (updatedEpisode.status === "ready") {
+              void apiRequest(`/briefings/${briefingId}/episodes`)
+                .then((latestEpisodes) => {
+                  if (!isMounted) return;
+                  setEpisodes(latestEpisodes || []);
+                })
+                .catch((refreshError) => {
+                  console.error("Could not refresh episode sources:", refreshError);
+                });
+            }
           }
 
           /*
@@ -147,10 +158,10 @@ function EpisodeList({ briefingId }: EpisodeListProps) {
         }
       )
       .subscribe((status) => {
-        console.log(
-          `Realtime subscription for briefing ${briefingId}:`,
-          status
-        );
+        // console.log(
+        //   `Realtime subscription for briefing ${briefingId}:`,
+        //   status
+        // );
       });
 
     /*
@@ -171,6 +182,9 @@ function EpisodeList({ briefingId }: EpisodeListProps) {
   const getStatusText = (status: string) => {
     switch (status) {
       case "pending":
+        return "Queued";
+
+      case "queued":
         return "Queued";
 
       case "researching":
@@ -296,6 +310,34 @@ function EpisodeList({ briefingId }: EpisodeListProps) {
                 {episode.error_message}
               </p>
             )}
+
+          {/* Research sources */}
+          {episode.sources && episode.sources.length > 0 && (
+            <details className="mt-4">
+              <summary className="cursor-pointer text-sm font-medium text-gray-700">
+                Research sources ({episode.sources.length})
+              </summary>
+              <ul className="mt-3 space-y-2">
+                {episode.sources.map((source, index) => (
+                  <li key={source.id || source.url} className="text-sm">
+                    <a
+                      href={source.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-blue-700 underline underline-offset-2 hover:text-blue-900"
+                    >
+                      {index + 1}. {source.title}
+                    </a>
+                    {source.published_at && (
+                      <span className="ml-2 text-xs text-gray-500">
+                        {source.published_at}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
 
           {/* Transcript */}
           {episode.status === "ready" &&
